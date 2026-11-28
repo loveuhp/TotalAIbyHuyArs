@@ -1,0 +1,98 @@
+name: Build Total AI APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tìm project (tự giải nén file .zip nếu có)
+        id: prep
+        run: |
+          if [ -f settings.gradle.kts ]; then
+            DIR=.
+          else
+            ZIP=$(ls *.zip 2>/dev/null | head -n1 || true)
+            if [ -z "$ZIP" ]; then
+              echo "Không thấy file .zip hoặc project, bỏ qua."
+              echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            mkdir -p _proj && unzip -q -o "$ZIP" -d _proj
+            F=$(find _proj -name settings.gradle.kts | head -n1)
+            if [ -z "$F" ]; then
+              echo "Trong zip không có settings.gradle.kts"
+              echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            DIR=$(dirname "$F")
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        if: steps.prep.outputs.ok == 'true'
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.prep.outputs.ok == 'true'
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug + release
+        if: steps.prep.outputs.ok == 'true'
+        working-directory: ${{ steps.prep.outputs.dir }}
+        run: gradle assembleDebug assembleRelease --no-daemon
+
+      - name: Ký APK release
+        if: steps.prep.outputs.ok == 'true'
+        working-directory: ${{ steps.prep.outputs.dir }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+            ALIAS="$KEY_ALIAS"; PASS="$KEY_PASSWORD"
+          else
+            echo "Chưa có secrets, tạo keystore tạm."
+            keytool -genkeypair -keystore release.jks -alias totalai \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass totalai123 -keypass totalai123 -dname "CN=Total AI"
+            ALIAS=totalai; PASS=totalai123
+          fi
+          UNSIGNED=$(find app/build/outputs/apk/release -name '*.apk' | head -n1)
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" aligned.apk
+          "$BT/apksigner" sign --ks release.jks --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$PASS" --key-pass "pass:$PASS" \
+            --out TotalAI-release.apk aligned.apk
+          cp app/build/outputs/apk/debug/app-debug.apk TotalAI-debug.apk
+
+      - name: Lưu artifact
+        if: steps.prep.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TotalAI-apk
+          path: |
+            ${{ steps.prep.outputs.dir }}/TotalAI-release.apk
+            ${{ steps.prep.outputs.dir }}/TotalAI-debug.apk
+
+      - name: Tạo GitHub Release
+        if: steps.prep.outputs.ok == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Total AI v${{ github.run_number }}
+          files: |
+            ${{ steps.prep.outputs.dir }}/TotalAI-release.apk
+            ${{ steps.prep.outputs.dir }}/TotalAI-debug.apk
